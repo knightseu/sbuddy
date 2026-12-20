@@ -113,9 +113,15 @@ export interface SearchFacets {
 }
 
 // Rounds in the order a Test is sat. Unlisted Rounds sort after these, by name;
-// NULL (single-Round Tests) sorts first.
+// NULL (single-Round Tests) sorts first. MATHCOUNTS, then BMT (#53): General /
+// Individual, the Focus subjects alphabetically, Team, Guts. 'team' is shared.
+const ROUND_KEYS = [
+  'sprint', 'target', 'team', 'countdown', 'masters',
+  'general', 'individual', 'algebra', 'analysis', 'calculus', 'combinatorics', 'discrete', 'geometry',
+  'number-theory', 'tournament', 'guts',
+];
 const ROUND_ORDER = (col: string) =>
-  `COALESCE(array_position(ARRAY['sprint','target','team','countdown','masters'], ${col}), 99), ${col} NULLS FIRST`;
+  `COALESCE(array_position(ARRAY[${ROUND_KEYS.map(k => `'${k}'`).join(',')}], ${col}), 99), ${col} NULLS FIRST`;
 
 const TEST_ROUNDS = `
   (SELECT COALESCE(json_agg(json_build_object('round', r.round, 'problemCount', r.n) ORDER BY ${ROUND_ORDER('r.round')}), '[]'::json)

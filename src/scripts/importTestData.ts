@@ -313,9 +313,10 @@ class AmcTestImporter implements TestImporter {
   }
 }
 
-// MATHCOUNTS importer (#12 format, lifted from the #14 pilot). One directory per
-// Test: <root>/<year>-<variant>/test.json plus figures/. Upserts by
-// (test, round, number) and never deletes, so ids stay stable across re-runs.
+// Competition → Test → Round importer (#12 format, lifted from the #14 pilot), for
+// MATHCOUNTS and BMT (#53). One directory per Test: <root>/<test>/test.json plus
+// figures/. Upserts by (test, round, number) and never deletes, so ids stay
+// stable across re-runs.
 interface MathcountsProblem {
   round: string;
   problemNumber: number;
@@ -329,15 +330,36 @@ interface MathcountsProblem {
   solutions: string[];
   /** Paths under figures/, relative to the Test directory. */
   images: string[];
+  /** Points the Problem is worth, where the Round format sets them (BMT Guts, #55). */
+  points?: number;
+  /** exact (default), estimation or open (#55); stored in test_problems.metadata, not shown. */
+  answerKind?: 'exact' | 'estimation' | 'open';
 }
 
+interface CompetitionInfo {
+  /** test_categories.name, and the folder under crawled_data/ and public/test-images/. */
+  name: string;
+  displayName: string;
+  description: string;
+}
+
+const COMPETITIONS: Record<'mathcounts' | 'bmt', CompetitionInfo> = {
+  mathcounts: { name: 'mathcounts', displayName: 'MATHCOUNTS', description: 'MATHCOUNTS competition problems' },
+  bmt: { name: 'bmt', displayName: 'BMT', description: 'Berkeley Math Tournament problems' },
+};
+
 interface MathcountsTest {
-  metadata: { competition: string; year: number; variant: string; name: string; [k: string]: unknown };
+  /** variant is absent for a Competition with one Test per year (BMT). */
+  metadata: { competition: string; year: number; variant?: string; name: string; [k: string]: unknown };
   problems: MathcountsProblem[];
 }
 
 class MathcountsTestImporter implements TestImporter {
-  constructor(private stats: ImportStats, private publicDir: string = path.join(__dirname, '../../public')) {}
+  constructor(
+    private stats: ImportStats,
+    private publicDir: string = path.join(__dirname, '../../public'),
+    private competition: CompetitionInfo = COMPETITIONS.mathcounts
+  ) {}
 
   /** Import every Test directory under root, skipping _-prefixed working folders. */
   async importAll(root: string): Promise<void> {
@@ -348,7 +370,7 @@ class MathcountsTestImporter implements TestImporter {
       try {
         await this.importTest(dir);
       } catch (error: any) {
-        this.stats.errors.push(`MATHCOUNTS ${testDir}: ${error.message}`);
+        this.stats.errors.push(`${this.competition.displayName} ${testDir}: ${error.message}`);
         console.error(`Failed to import ${dir}:`, error.message);
       }
     }
@@ -379,15 +401,17 @@ class MathcountsTestImporter implements TestImporter {
 
     // Figures -> public/, which express.static already serves.
     if (fs.existsSync(figSrc)) {
-      const figDst = path.join(this.publicDir, 'test-images', 'mathcounts', testDir);
+      const figDst = path.join(this.publicDir, 'test-images', this.competition.name, testDir);
       fs.mkdirSync(figDst, { recursive: true });
       for (const f of fs.readdirSync(figSrc)) fs.copyFileSync(path.join(figSrc, f), path.join(figDst, f));
     }
 
+    const c = this.competition;
     const cat = await db.query(
       `INSERT INTO test_categories (name, display_name, description)
-       VALUES ('mathcounts', 'MATHCOUNTS', 'MATHCOUNTS competition problems')
-       ON CONFLICT (name) DO UPDATE SET display_name = EXCLUDED.display_name RETURNING id`
+       VALUES ($1, $2, $3)
+       ON CONFLICT (name) DO UPDATE SET display_name = EXCLUDED.display_name RETURNING id`,
+      [c.name, c.displayName, c.description]
     );
     const categoryId = cat.rows[0].id;
 
@@ -397,49 +421,53 @@ class MathcountsTestImporter implements TestImporter {
       testId = existing.rows[0].id;
       await db.query(
         `UPDATE tests SET year = $2, variant = $3, problem_count = $4, metadata = $5, updated_at = NOW() WHERE id = $1`,
-        [testId, m.year, m.variant, test.problems.length, JSON.stringify(m)]
+        [testId, m.year, m.variant ?? null, test.problems.length, JSON.stringify(m)]
       );
     } else {
       const ins = await db.query(
         `INSERT INTO tests (category_id, name, year, variant, problem_count, metadata, crawled_at)
          VALUES ($1, $2, $3, $4, $5, $6, NOW()) RETURNING id`,
-        [categoryId, m.name, m.year, m.variant, test.problems.length, JSON.stringify(m)]
+        [categoryId, m.name, m.year, m.variant ?? null, test.problems.length, JSON.stringify(m)]
       );
       testId = ins.rows[0].id;
     }
 
-    const publicUrl = (rel: string) => rel.replace(/^figures\//, `/test-images/mathcounts/${testDir}/`);
+    const publicUrl = (rel: string) => rel.replace(/^figures\//, `/test-images/${c.name}/${testDir}/`);
     let upserted = 0;
     const seen = new Set<string>();
     for (const p of test.problems) {
       seen.add(`${p.round}-${p.problemNumber}`);
       const row = await db.query(
-        `INSERT INTO test_problems (test_id, round, problem_number, content, correct_answer, answer_unit, answer_alternatives, images)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO test_problems (test_id, round, problem_number, content, correct_answer, answer_unit,
+                                    answer_alternatives, images, points, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT ON CONSTRAINT test_problems_test_round_number_key DO UPDATE SET
            content = EXCLUDED.content, correct_answer = EXCLUDED.correct_answer,
            answer_unit = EXCLUDED.answer_unit, answer_alternatives = EXCLUDED.answer_alternatives,
-           images = EXCLUDED.images, updated_at = NOW()
+           images = EXCLUDED.images, points = EXCLUDED.points,
+           metadata = COALESCE(test_problems.metadata, '{}'::jsonb) || EXCLUDED.metadata, updated_at = NOW()
          RETURNING id`,
         [testId, p.round, p.problemNumber, p.content, p.answer, p.answerUnit ?? null,
-         p.answerAlternatives ?? [], (p.images || []).map(publicUrl)]
+         p.answerAlternatives ?? [], (p.images || []).map(publicUrl), p.points ?? null,
+         JSON.stringify(p.answerKind ? { answer_kind: p.answerKind } : {})]
       );
       const problemId = row.rows[0].id;
       upserted++;
 
-      // Zero or one official solution: update it in place so its id is stable too.
-      const text = p.solutions?.[0];
-      if (text) {
+      // Official solutions in order (BMT prints several): each is updated in place by
+      // its order, so its id is stable too.
+      for (const [i, text] of (p.solutions || []).entries()) {
+        if (!text) continue;
         const sol = text.replace(/\[DIAGRAM:\s*(figures\/[^\]\s]+)\]/g, (_, rel) => `[DIAGRAM: ${publicUrl(rel)}]`);
         const upd = await db.query(
-          `UPDATE problem_solutions SET solution_text = $2, updated_at = NOW()
-           WHERE problem_id = $1 AND is_official AND solution_order = 1`,
-          [problemId, sol]
+          `UPDATE problem_solutions SET solution_text = $3, updated_at = NOW()
+           WHERE problem_id = $1 AND is_official AND solution_order = $2`,
+          [problemId, i + 1, sol]
         );
         if (upd.rowCount === 0) {
           await db.query(
-            `INSERT INTO problem_solutions (problem_id, solution_text, solution_order, is_official) VALUES ($1, $2, 1, TRUE)`,
-            [problemId, sol]
+            `INSERT INTO problem_solutions (problem_id, solution_text, solution_order, is_official) VALUES ($1, $2, $3, TRUE)`,
+            [problemId, sol, i + 1]
           );
         }
         this.stats.solutionsImported++;
@@ -457,13 +485,13 @@ class MathcountsTestImporter implements TestImporter {
 }
 
 // Main import orchestrator
-type Competition = 'amc' | 'mathcounts';
+type Competition = 'amc' | 'mathcounts' | 'bmt';
 
 // The AMC importer is not idempotent (re-running it duplicates every Test), so
-// adding MATHCOUNTS to a populated database must use only: ['mathcounts'].
+// adding MATHCOUNTS or BMT to a populated database must use only: ['mathcounts'] / ['bmt'].
 async function importAllTests(
   dataDir: string = 'crawled_data',
-  only: Competition[] = ['amc', 'mathcounts']
+  only: Competition[] = ['amc', 'mathcounts', 'bmt']
 ): Promise<ImportStats> {
   const stats: ImportStats = {
     testsImported: 0,
@@ -478,6 +506,9 @@ async function importAllTests(
   try {
     if (only.includes('mathcounts')) {
       await new MathcountsTestImporter(stats).importAll(path.join(dataDir, 'mathcounts'));
+    }
+    if (only.includes('bmt')) {
+      await new MathcountsTestImporter(stats, undefined, COMPETITIONS.bmt).importAll(path.join(dataDir, 'bmt'));
     }
     if (!only.includes('amc')) return stats;
 
@@ -526,8 +557,8 @@ async function main() {
   const only = onlyArg
     ? (onlyArg.slice('--only='.length).split(',') as Competition[])
     : undefined;
-  if (only?.some(c => c !== 'amc' && c !== 'mathcounts')) {
-    throw new Error(`--only takes amc and/or mathcounts, got: ${onlyArg}`);
+  if (only?.some(c => !['amc', 'mathcounts', 'bmt'].includes(c))) {
+    throw new Error(`--only takes amc, mathcounts and/or bmt, got: ${onlyArg}`);
   }
 
   console.log('===================================');

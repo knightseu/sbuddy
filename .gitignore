@@ -26,4 +26,9 @@ crawled_data/mathcounts/*
 !crawled_data/mathcounts/README.md
 public/test-images/mathcounts/
 
+# BMT content: personal use only, never committed (repo is public)
+crawled_data/bmt/*
+!crawled_data/bmt/README.md
+public/test-images/bmt/
+
 __pycache__/

@@ -20,6 +20,12 @@ vision.py in the bulk run):
                       figure is referenced as [DIAGRAM: figures/solution-<key>.png],
                       the marker the viewer already turns into an <img>
 
+BMT (draft.json from extract.py --competition bmt, #53 #55): Rounds go in
+the BMT profile's order, a sol-*.json value may be a list (several official
+solutions), Guts Problems get "points" from the set table, every Problem gets
+"answerKind" (exact / estimation / open, with review.json
+answerKindOverrides), and review.json excludeProblems are left out.
+
 Writes <out>/test.json and <out>/figures/*.png in the format decided in #12.
 Every Problem in the draft must have content and an answer; the build fails
 loudly otherwise, so nothing half-reviewed reaches the importer.
@@ -31,6 +37,9 @@ import re
 import shutil
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script dir off the path
+from profiles import answer_kind, bmt_round_rank, guts_points  # noqa: E402
 
 ROUND_ORDER = {"sprint": 0, "target": 1, "team": 2, "countdown": 3}
 SUPERSCRIPTS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
@@ -65,6 +74,11 @@ def main(work, out):
     answers = merged(work, "answers-*.json")
     solutions = merged(work, "sol-*.json")
 
+    bmt = draft.get("competition") == "bmt"
+    year = review["metadata"].get("year")
+    rank = (lambda r: bmt_round_rank(r)) if bmt else (lambda r: ROUND_ORDER[r])
+    drop = set(review.get("excludeProblems", []))  # Problems with no fixed Answer (#55)
+    kinds = review.get("answerKindOverrides", {})
     excluded = set(review.get("figureExclude", []))
     skip = set(review.get("skipRounds", []))  # Rounds left out of this import, e.g. countdown
     unit_overrides = review.get("unitOverrides", {})
@@ -73,8 +87,11 @@ def main(work, out):
 
     (out / "figures").mkdir(parents=True, exist_ok=True)
     problems, missing = [], []
-    for p in sorted((p for p in draft["problems"] if p["round"] not in skip), key=lambda p: (ROUND_ORDER[p["round"]], p["problemNumber"])):
+    for p in sorted((p for p in draft["problems"] if p["round"] not in skip),
+                    key=lambda p: (rank(p["round"]), p["problemNumber"])):
         key = f"{p['round']}-{p['problemNumber']:02d}"
+        if key in drop:
+            continue
         if key not in content:
             missing.append(f"{key}: content")
         if key not in answers:
@@ -90,7 +107,12 @@ def main(work, out):
             entry["answerUnit"] = unit
         if key in alternatives:
             entry["answerAlternatives"] = alternatives[key]
-        entry["solutions"] = [solutions[key]] if key in solutions else []
+        sol = solutions.get(key)
+        entry["solutions"] = (sol if isinstance(sol, list) else [sol]) if sol else []
+        if bmt:
+            if p["round"] == "guts":
+                entry["points"] = guts_points(year, p["problemNumber"])
+            entry["answerKind"] = answer_kind(p["round"], p["problemNumber"], kinds)
         for ref in re.findall(r"\[DIAGRAM:\s*figures/([^\]\s]+)\]", " ".join(entry["solutions"])):
             if not (work / "figcrops" / ref).exists():
                 missing.append(f"{key}: solution figure {ref}")

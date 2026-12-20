@@ -247,5 +247,79 @@ class NewRounds(unittest.TestCase):
             self.assertEqual(merged, {"sprint-01": "kimi", "countdown-01": "3", "countdown-02": "4"})
 
 
+class Bmt(unittest.TestCase):
+    """Band readings (#53) and the Guts profile (#55). Synthetic text only."""
+
+    def test_band_sections_and_continued_parts(self):
+        text = ("=== problem\n3. Find the sum.\n=== answer\n\\frac{2}{5} || 0.4\n=== solution\nAdd [DIAGRAM] them."
+                "\n=== solution\nOr subtract.\n=== continued\nThen done, $\\boxed{\\frac{2}{5}}$.")
+        problem, answer, sols = v.parse_band(text)
+        self.assertEqual(problem, "3. Find the sum.")
+        self.assertEqual(answer, "\\frac{2}{5} || 0.4")
+        self.assertEqual(sols, ["Add [DIAGRAM] them.", "Or subtract.\nThen done, $\\boxed{\\frac{2}{5}}$."])
+
+    def test_inline_solution_labels_split_solutions(self):
+        text = ("=== problem\nFind x.\n=== answer\n2\n=== solution\nSolution 1: Guess.\n"
+                "=== continued\nSo $x = 2$.\n\nSolution 2: There is a faster way.\nDone.")
+        _, _, sols = v.parse_band(text)
+        self.assertEqual(sols, ["Guess.\nSo $x = 2$.", "There is a faster way.\nDone."])
+        # a mid-line mention is not a label
+        _, _, sols = v.parse_band("=== solution\nAs in Solution 2: none.")
+        self.assertEqual(sols, ["As in Solution 2: none."])
+
+    def test_figures_follow_diagram_markers(self):
+        warnings = []
+        out = v.place_figures(["See [DIAGRAM] here.", "And [DIAGRAM] [DIAGRAM]."],
+                              ["solution-guts-01.png", "solution-guts-01-2.png"], "guts-01", warnings)
+        self.assertEqual(out, ["See [DIAGRAM: figures/solution-guts-01.png] here.",
+                               "And [DIAGRAM: figures/solution-guts-01-2.png] ."])
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(v.place_figures(["Text."], ["solution-a.png"], "a", []),
+                         ["[DIAGRAM: figures/solution-a.png] Text."])
+
+    def bmt_dir(self, root):
+        import json
+        (root / "bands").mkdir()
+        (root / "draft.json").write_text(json.dumps({
+            "competition": "bmt",
+            "problems": [{"round": "algebra", "problemNumber": n, "textLayer": "What is the total number of apples?"}
+                         for n in (1, 2)],
+            "textAnswers": {"algebra-01": {"value": "−12", "clean": True},
+                            "algebra-02": {"value": "", "clean": False}},
+            "bands": {"algebra-01": {"parts": 2}, "algebra-02": {"parts": 1}},
+            "solutionFigures": {}}))
+        (root / "review.json").write_text(json.dumps({"metadata": {"rounds": {"algebra": {"problem_count": 2}}}}))
+        return v.make_test(root)
+
+    def test_bmt_jobs_assembly_and_gates(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = self.bmt_dir(Path(d))
+            self.assertIsInstance(t, v.BmtTest)
+            self.assertEqual([(j[0], j[1]) for j in t.jobs()],
+                             [("band", "algebra-01"), ("band", "algebra-01#p2"), ("band", "algebra-02")])
+            band = "=== problem\nWhat is the total number of apples?\n=== answer\n{a}\n=== solution\nCount."
+            r = t.assemble({("band", "algebra-01"): band.format(a="-12"),
+                            ("band", "algebra-01#p2"): "More counting.",
+                            ("band", "algebra-02"): band.format(a="\\frac{1}{2}")})
+            self.assertEqual(r["solutions"]["algebra-01"], ["Count.\nMore counting."])
+            self.assertEqual(r["answers"]["algebra-02"], "$\\frac{1}{2}$")
+            self.assertEqual(t.gate(r), {})  # -12 matches the text layer's U+2212 minus
+            r["answers"]["algebra-01"] = "12"
+            self.assertEqual([f["gate"] for f in t.gate(r)["algebra-01"]], ["answer-line"])
+            self.assertEqual(t.unverified(), ["algebra-02"])
+
+
+class BmtProfile(unittest.TestCase):
+    def test_guts_points_and_answer_kinds(self):
+        import profiles
+        self.assertEqual([profiles.guts_points(2025, n) for n in (1, 4, 22, 24, 25, 27)], [10, 11, 21, 21, 25, 25])
+        self.assertEqual(profiles.guts_points(2022, 22), 20)
+        self.assertEqual(profiles.answer_kind("guts", 26), "estimation")
+        self.assertEqual(profiles.answer_kind("guts", 24), "exact")
+        self.assertEqual(profiles.answer_kind("guts", 26, {"guts-26": "open"}), "open")
+        self.assertEqual(profiles.bmt_round_format("guts", 2021)["time_limit_seconds"], 3600)
+        self.assertLess(profiles.bmt_round_rank("calculus"), profiles.bmt_round_rank("guts"))
+
+
 if __name__ == "__main__":
     unittest.main()

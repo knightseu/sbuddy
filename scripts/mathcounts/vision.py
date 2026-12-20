@@ -153,6 +153,36 @@ where <round> is sprint, target, team or countdown, from the solution's heading 
 - If the page has no solutions, output exactly NONE."""
 
 
+BAND_PROMPT = f"""This image is one problem from the official solutions of a math competition: the problem restated, then "Answer:", then one or more solutions. Transcribe it exactly, in this form:
+
+=== problem
+<the problem statement>
+=== answer
+<the answer>
+=== solution
+<the solution>
+
+- Problem: leave out the problem number. Keep every word, including instructions such as "Express your answer as a common fraction." Do not describe pictures, graphs or geometric diagrams; a table of data is transcribed as an array.
+- Answer: the answer after "Answer:" only, as LaTeX without dollar signs: \\frac{{2}}{{5}}, 3\\sqrt{{2}}, 9\\pi. If it gives more than one accepted answer ("A or B"), separate them with " || ".
+- Solution: everything after "Solution:". If there are several ("Solution 1:", "Solution 2:"), start each with its own === solution line and leave out the "Solution 1:" label. Where a solution has a figure or diagram, write [DIAGRAM] at that spot and do not describe it. A boxed value is written \\boxed{{...}} inside math.
+- Transcribe exactly. Do not solve, shorten or correct anything; copy typos and errors as printed.
+{MATH_RULES}
+- Output only the three parts: no preamble, no commentary."""
+
+BAND_CONTINUED_PROMPT = f"""This image continues the solutions of one math competition problem from a previous image. Transcribe it exactly.
+
+Start with the line
+=== continued
+If a new solution starts on this image ("Solution 2:"), put a line
+=== solution
+before it and leave out its label.
+
+- Where a solution has a figure or diagram, write [DIAGRAM] at that spot and do not describe it. A boxed value is written \\boxed{{...}} inside math.
+- Transcribe exactly. Do not solve, shorten or correct anything.
+{MATH_RULES}
+- Output only the transcription: no preamble, no commentary."""
+
+
 class CapExceeded(Exception):
     pass
 
@@ -600,7 +630,8 @@ def overlap(text_layer, vision):
 
 
 def norm_value(s):
-    s = (s or "").replace("\\$", "").replace("$", "")
+    s = (s or "").replace("\\$", "").replace("$", "").replace("\u2212", "-").replace("\u03c0", "\\pi")
+    s = re.sub(r"\\boxed\s*\{(.*)\}", r"\1", s)
     s = re.sub(r"\\(?:mathbf|textbf|boldsymbol|bm)\b", "", s)
     s = re.sub(r"\\text\s*\{[^{}]*\}", "", s)
     s = re.sub(r"\\%|%|\^\s*\{?\\circ\}?|°|\\approx", "", s)  # 25% vs 25, 30° vs 30
@@ -783,6 +814,196 @@ class Test:
         return gate(reading, self.draft, self.expected_counts(), bool(self.solution_pages), self.overrides)
 
 
+# --------------------------------------------------------------------------
+# BMT (#53): one call per solutions-file band, gated against the text layer
+
+
+def parse_band(text):
+    """'=== problem / === answer / === solution' sections -> (problem, answer,
+    [solutions]); '=== continued' text joins the last solution."""
+    problem, answer, sols, cur = None, None, [], None
+    buf = []
+
+    def flush():
+        nonlocal problem, answer
+        body = "\n".join(buf).strip()
+        if cur == "problem":
+            problem = body
+        elif cur == "answer":
+            answer = body
+        elif cur == "solution":
+            sols.append(body)
+        elif cur == "continued":
+            if sols:
+                sols[-1] = (sols[-1] + "\n" + body).strip()
+            elif body:
+                sols.append(body)
+
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*===\s*(problem|answer|solution|continued)\s*$", line, re.I)
+        if m:
+            flush()
+            cur, buf = m.group(1).lower(), []
+        else:
+            buf.append(line)
+    flush()
+    # The model sometimes writes "Solution 2:" inline instead of a new
+    # === solution line (often across a continued part): split there and
+    # drop the label, as the prompt asks.
+    split = []
+    for sol in sols:
+        parts = SOLUTION_LABEL.split(sol)
+        split.extend(p.strip() for p in parts)
+    return problem, answer, [x for x in split if x]
+
+
+SOLUTION_LABEL = re.compile(r"(?:^|\n)[ \t]*(?:\*\*)?Solution(?:[ \t]+\d+)?[ \t]*[:.](?:\*\*)?[ \t]*")
+
+
+def place_figures(solutions, names, key, warnings):
+    """[DIAGRAM] markers take the solution figures in order; extras are dropped
+    with a warning, and figures with no marker go before the first solution."""
+    names = list(names)
+    out = []
+    for sol in solutions:
+        def sub(_):
+            if names:
+                return f" [DIAGRAM: figures/{names.pop(0)}] "
+            warnings.append(f"{key}: a solution has more [DIAGRAM] markers than figures")
+            return " "
+        out.append(re.sub(r"(?<=\S)  +(?=\S)", " ", re.sub(r"\s*\[DIAGRAM\]\s*", sub, sol)).strip())
+    if names and out:
+        out[0] = " ".join(f"[DIAGRAM: figures/{n}]" for n in names) + " " + out[0]
+    return out
+
+
+class BmtTest(Test):
+    """A BMT Test's work dir from extract.py --competition bmt: bands/ hold one
+    image per Problem (more parts for a long one), draft.json the text layer."""
+
+    def __init__(self, work, rounds=None):
+        self.work = Path(work)
+        self.name = self.work.name
+        self.draft = json.loads((self.work / "draft.json").read_text())
+        review_path = self.work / "review.json"
+        self.review = json.loads(review_path.read_text()) if review_path.exists() else {}
+        self.skip = set(self.review.get("skipRounds", []))
+        self.rounds = set(rounds) if rounds else None
+        # excludeProblems: Problems with no fixed Answer (crowd-dependent Guts, #55)
+        self.excluded = set(self.review.get("excludeProblems", []))
+        self.draft["problems"] = [p for p in self.draft["problems"]
+                                  if self.kept(key_of(p["round"], p["problemNumber"]))
+                                  and key_of(p["round"], p["problemNumber"]) not in self.excluded]
+        self.keys = [key_of(p["round"], p["problemNumber"]) for p in self.draft["problems"]]
+        self.answer_pages, self.solution_pages = [], []
+        self.corrections = self.review.get("visionCorrections", {})
+        self.overrides = self.review.get("visionOverrides", {})
+        self.figures = self.draft.get("solutionFigures", {})
+        self.text_answers = self.draft.get("textAnswers", {})
+        self.warnings = [] if review_path.exists() else ["no review.json: counts not checked"]
+
+    def expected_counts(self):
+        rounds = self.review.get("metadata", {}).get("rounds", {})
+        out = {}
+        for r, v in rounds.items():
+            if "problem_count" in v and self.kept(r + "-"):
+                out[r] = v["problem_count"] - sum(k.startswith(r + "-") for k in self.excluded)
+        return out
+
+    def band_images(self, key):
+        parts = self.draft.get("bands", {}).get(key, {}).get("parts", 1)
+        return [self.work / "bands" / (f"{key}.png" if i == 0 else f"{key}-p{i + 1}.png") for i in range(parts)]
+
+    def jobs(self, keys=None, answer_pages=None, solution_pages=None):
+        out = []
+        for k in self.keys if keys is None else keys:
+            for i, img in enumerate(self.band_images(k)):
+                out.append(("band", k if i == 0 else f"{k}#p{i + 1}", img,
+                            BAND_PROMPT if i == 0 else BAND_CONTINUED_PROMPT))
+        return out
+
+    def assemble(self, results):
+        content, answers, alternatives, solutions, warnings = {}, {}, {}, {}, []
+        for k in self.keys:
+            text = results.get(("band", k))
+            if not text:
+                continue
+            for i in range(1, len(self.band_images(k))):
+                more = results.get(("band", f"{k}#p{i + 1}"))
+                if more is None:
+                    warnings.append(f"{k}: band part {i + 1} not read")
+                    continue
+                if not re.match(r"^\s*===\s*(continued|solution)", more, re.I):
+                    more = "=== continued\n" + more
+                text += "\n" + more
+            problem, answer, sols = parse_band(text)
+            if problem:
+                problem = ITEM_NUMBER.sub("", problem, count=1) if re.match(r"^\s*\d{1,2}\.\s", problem) else problem
+                content[k] = demath(tidy(problem))
+            if answer:
+                vals = [a.strip().strip("$").strip() for a in answer.splitlines()[0].split("||")]
+                vals = [v for v in vals if v]
+                if vals:
+                    answers[k] = as_display(vals[0])
+                    if len(vals) > 1:
+                        alternatives[k] = vals[1:]
+            if sols:
+                solutions[k] = place_figures([tidy(x) for x in sols], self.figures.get(k, []), k, warnings)
+        for field, fixes in (("content", content), ("answers", answers),
+                             ("alternatives", alternatives), ("solutions", solutions)):
+            fixes.update(self.corrections.get(field, {}))
+        return {"content": content, "answers": answers, "alternatives": alternatives,
+                "solutions": solutions, "answerSource": {}, "solutionSource": {}, "warnings": warnings}
+
+    def gate(self, reading):
+        """BMT gates (#53): prose overlap with the problems file; the Answer
+        equals the text layer's "Answer:" line where that line is clean (the
+        others go to the spot-check list); counts; content, Answer, Solution."""
+        fails = {}
+
+        def fail(k, kind, detail):
+            if kind not in self.overrides.get(k, []) and kind not in self.overrides.get("*", []):
+                fails.setdefault(k, []).append({"gate": kind, "detail": detail})
+
+        for p in self.draft["problems"]:
+            k = key_of(p["round"], p["problemNumber"])
+            content = reading["content"].get(k, "")
+            if not content:
+                fail(k, "content", "no problem text")
+            else:
+                covered, faithful = overlap(p["textLayer"], content)
+                if faithful < OVERLAP_MIN or covered < COVER_MIN:
+                    fail(k, "overlap", f"prose overlap: {faithful:.0%} of the reading in the text layer, "
+                                       f"{covered:.0%} of the text layer in the reading")
+            answer = reading["answers"].get(k)
+            if not answer:
+                fail(k, "answer", "no answer")
+            else:
+                ta = self.text_answers.get(k)
+                accepted = {norm_value(a) for a in [answer] + reading["alternatives"].get(k, [])}
+                if ta and ta["clean"] and norm_value(ta["value"]) not in accepted:
+                    fail(k, "answer-line", f"answer {answer!r}, text layer says {ta['value']!r}")
+            if not reading["solutions"].get(k):
+                fail(k, "solution", "no solution")
+        for rnd, want in self.expected_counts().items():
+            got_p = sum(k.startswith(rnd + "-") for k in self.keys)
+            got_a = sum(k.startswith(rnd + "-") for k in reading["answers"])
+            if got_p != want:
+                fail(f"{rnd}-*", "count", f"{got_p} Problems, the Round format says {want}")
+            if got_a != want:
+                fail(f"{rnd}-*", "count", f"{got_a} answers, the Round format says {want}")
+        return fails
+
+    def unverified(self):
+        """Answers the text layer can't confirm: they join the spot-check list."""
+        return [k for k in self.keys if not self.text_answers.get(k, {}).get("clean")]
+
+
+def make_test(work, rounds=None):
+    draft = json.loads((Path(work) / "draft.json").read_text())
+    return (BmtTest if draft.get("competition") == "bmt" else Test)(work, rounds)
+
+
 def run_jobs(client, test, model, jobs, concurrency):
     results = {}
     with cf.ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -817,6 +1038,8 @@ def neighbour_pages(test, key, source, pages):
 
 
 def reread_jobs(test, reading, fails):
+    if isinstance(test, BmtTest):  # the whole band of each failed key
+        return test.jobs(keys=[k for k in test.keys if k in fails])
     keys, a_pages, s_pages = set(), set(), set()
     for k, items in fails.items():
         kinds = {i["gate"] for i in items}
@@ -862,8 +1085,9 @@ def timed_jobs(client, test, spec, jobs, concurrency, wall, name):
 
 
 def process(test, client, args):
-    print(f"== {test.name}: {len(test.keys)} Problems, {len(test.answer_pages)} answer pages, "
-          f"{len(test.solution_pages)} solution pages" + (f" (rounds {','.join(sorted(test.rounds))})"
+    print(f"== {test.name}: {len(test.keys)} Problems, " + (
+          f"{len(test.jobs())} band images" if isinstance(test, BmtTest) else
+          f"{len(test.answer_pages)} answer pages, {len(test.solution_pages)} solution pages") + (f" (rounds {','.join(sorted(test.rounds))})"
                                                           if test.rounds else ""))
     wall = {}
     jobs = test.jobs()
@@ -901,7 +1125,8 @@ def process(test, client, args):
         failures = {k: {"failures": v,
                         "local": {f: reading[f].get(k) for f in ("content", "answers", "solutions")},
                         "kimi": {f: second[f].get(k) for f in ("content", "answers", "solutions")},
-                        "crop": f"crops/{k}.png" if k in test.keys else None}
+                        "crop": (f"bands/{k}.png" if isinstance(test, BmtTest) else f"crops/{k}.png")
+                        if k in test.keys else None}
                     for k, v in fails_after.items()}
         reading, fails = merged, fails_after
     else:
@@ -915,7 +1140,7 @@ def process(test, client, args):
             data = merge_keys(json.loads(path.read_text()), data, test)
         write_json(path, dict(sorted(data.items())))
     spot = sorted(set(random.Random(test.name).sample(test.keys, min(SPOT_CHECK, len(test.keys))))
-                  | set(fell))
+                  | set(fell) | set(test.unverified() if isinstance(test, BmtTest) else []))
     cost = client.test_cost.get(test.name, 0.0)
     calls = {b: c for (t, b), c in sorted(client.test_calls.items()) if t == test.name}
     report = {"test": test.name, "rounds": sorted(test.rounds) if test.rounds else None,
@@ -1062,7 +1287,7 @@ def main(argv=None):
     try:
         for work in args.work:
             try:
-                test = Test(work, rounds)
+                test = make_test(work, rounds)
             except ValueError as e:
                 print(f"   skipped: {e}")
                 failed.append(Path(work).name)

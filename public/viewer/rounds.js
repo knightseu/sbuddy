@@ -14,9 +14,11 @@
             .replace(/"/g, '&quot;');
     }
 
-    /** "sprint" -> "Sprint". */
+    /** "sprint" -> "Sprint", "number-theory" -> "Number Theory". */
     function roundLabel(round) {
-        return round ? round.charAt(0).toUpperCase() + round.slice(1) : '';
+        return round
+            ? round.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+            : '';
     }
 
     /** "Sprint 12" for a multi-Round Test, "Problem 12" for a single-Round Test (AMC). */
